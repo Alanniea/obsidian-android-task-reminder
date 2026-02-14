@@ -1,0 +1,12 @@
+/* 设置界面的简单样式优化 */
+.task-reminder-settings-header {
+    border-bottom: 1px solid var(--background-modifier-border);
+    padding-bottom: 10px;
+    margin-bottom: 20px;
+}
+
+/* 可以在这里添加针对 Notice 通知的自定义样式 */
+.notice {
+    border-left: 4px solid var(--interactive-accent);
+}
+
