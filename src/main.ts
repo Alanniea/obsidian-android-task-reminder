@@ -222,6 +222,13 @@ interface ActionOption {
 	cls: string;
 }
 
+interface BirthdayData {
+	name: string;
+	date: string;
+	type: 'solar' | 'lunar';
+	advance: boolean;
+}
+
 interface ReminderEntry {
 	id: string;
 	type: 'absolute' | 'relative';
@@ -256,12 +263,12 @@ class NaturalLanguageParser {
 		}
 
 		// 2. Weekdays
-		const weekRegex = /(下)?(周|星期)([一二三四五六日\d])/;
+		const weekRegex = /(下)?(周|星期|礼拜)([一二三四五六日天\d])/;
 		const weekMatch = text.match(weekRegex);
 		if (weekMatch) {
 			const isNext = !!weekMatch[1];
 			const dayChar = weekMatch[3] || ""; 
-			const dayMap: Record<string, number> = { "一":1, "1":1, "二":2, "2":2, "三":3, "3":3, "四":4, "4":4, "五":5, "5":5, "六":6, "6":6, "日":0, "7":0 };
+			const dayMap: Record<string, number> = { "一":1, "1":1, "二":2, "2":2, "三":3, "3":3, "四":4, "4":4, "五":5, "5":5, "六":6, "6":6, "日":0, "天":0, "7":0 };
 			const targetDay = dayMap[dayChar];
 			
 			if (targetDay !== undefined) {
@@ -507,7 +514,6 @@ export default class ReminderPlugin extends Plugin {
 
     muteExpiredReminders() {
         const now = window.moment();
-        let pendingCleared = false;
 
         this.taskCache.forEach((tasks, path) => {
             tasks.forEach(task => {
@@ -516,20 +522,10 @@ export default class ReminderPlugin extends Plugin {
                     if (timeObj.moment.isSameOrBefore(now)) {
                         const uniqueId = `${path}-${task.lineIndex}-${timeObj.moment.unix()}`;
                         this.remindedTasks.add(uniqueId);
-
-                        if (this.settings.pendingTaskPath === path && this.settings.pendingTaskLine === task.lineIndex) {
-                            this.settings.pendingTaskPath = '';
-                            this.settings.pendingTaskLine = -1;
-                            pendingCleared = true;
-                        }
                     }
                 });
             });
         });
-
-        if (pendingCleared) {
-            this.saveSettings();
-        }
     }
 
 	hydrateTasks(serialized: SerializedTaskItem[]): TaskItem[] {
@@ -952,7 +948,12 @@ export default class ReminderPlugin extends Plugin {
 		const newTime = window.moment().add(minutes, 'minutes');
 		const newTimeStr = `📅 ${newTime.format('YYYY-MM-DD HH:mm')}`;
 
-		lines[lineIndex] = line + " " + newTimeStr;
+		const dateRegex = /(?:📅|🐉) \d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?/;
+		if (line.match(dateRegex)) {
+			lines[lineIndex] = line.replace(dateRegex, newTimeStr);
+		} else {
+			lines[lineIndex] = line + " " + newTimeStr;
+		}
 		await this.app.vault.modify(file, lines.join('\n'));
 	}
 
@@ -971,21 +972,12 @@ export default class ReminderPlugin extends Plugin {
 	}
 
     // [MODIFIED] 增强完成逻辑：支持中文单位、每字前缀 (如 🔁 每3天)
-	async completeTask(path: string, lineIndex: number) {
-		const file = this.app.vault.getAbstractFileByPath(path);
-		if (!(file instanceof TFile)) return;
-		const content = await this.app.vault.read(file);
-		const lines = content.split('\n');
-		if (lineIndex >= lines.length) return;
-
-		const targetLine = lines[lineIndex];
-		if (!targetLine) return;
-
+	private getCompletedLine(targetLine: string): string {
 		const recurRegex = /🔁\s*(?:每)?(\d+)?(d|w|m|y|天|周|月|年|农历每年|daily|weekly|monthly|yearly|yearly-lunar)/i;
 		const recurMatch = targetLine.match(recurRegex);
 
 		if (recurMatch) {
-            const count = parseInt(recurMatch[1] || "1");
+			const count = parseInt(recurMatch[1] || "1");
 			let interval = (recurMatch[2] || "").toLowerCase();
 
 			if (interval === '天' || interval === 'daily') interval = 'd';
@@ -996,57 +988,76 @@ export default class ReminderPlugin extends Plugin {
 
 			const dateRegexGlobal = /(?:📅|🐉) (\d{4}-\d{2}-\d{2})(?: (\d{2}:\d{2}))?/g;
 
-			let newLine = targetLine.replace(dateRegexGlobal, (match, dateStr, timeStr) => {
+			const newLine = targetLine.replace(dateRegexGlobal, (match, dateStr, timeStr) => {
 				const icon = match.includes('🐉') ? '🐉' : '📅';
 				timeStr = timeStr || this.settings.defaultTime;
-				let newDateStr = match;
 
-				if (interval === 'yearly-lunar' || icon === '🐉') {
+				if (icon === '🐉') {
 					const [y, m, d] = (dateStr || "").split('-').map(Number);
-					if (interval === 'y' || interval === 'yearly-lunar') {
+					if (interval === 'y' || interval === 'yearly-lunar' || interval === 'yearly') {
 						const nextYear = (y || 0) + 1;
-						newDateStr = `🐉 ${nextYear}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')} ${timeStr}`;
+						return `🐉 ${nextYear}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')} ${timeStr}`;
 					} else {
 						try {
-							let lunar = Lunar.fromYmd(y, m, d);
-							let solar = lunar.getSolar();
-							let solarDate = new Date(solar.getYear(), solar.getMonth() - 1, solar.getDay());
+							const lunar = Lunar.fromYmd(y, m, d);
+							const solar = lunar.getSolar();
+							const solarDate = new Date(solar.getYear(), solar.getMonth() - 1, solar.getDay());
 							
 							if (interval === 'd') solarDate.setDate(solarDate.getDate() + count);
 							else if (interval === 'w') solarDate.setDate(solarDate.getDate() + count * 7);
 							else if (interval === 'm') {
+								// 简单的农历加月逻辑，尝试保持日期
 								let nextM = (m || 0) + count;
 								let nextY = y || 0;
 								while (nextM > 12) { nextM -= 12; nextY++; }
-								newDateStr = `🐉 ${nextY}-${String(nextM).padStart(2, '0')}-${String(d).padStart(2, '0')} ${timeStr}`;
-                                return newDateStr; 
+								// 检查日期合法性
+								let nextLunar = Lunar.fromYmd(nextY, nextM, d);
+								return `🐉 ${nextLunar.getYear()}-${String(nextLunar.getMonth()).padStart(2, '0')}-${String(nextLunar.getDay()).padStart(2, '0')} ${timeStr}`;
 							}
 
 							if (interval !== 'm') {
-								let nextSolar = Solar.fromYmd(solarDate.getFullYear(), solarDate.getMonth() + 1, solarDate.getDate());
-								let nextLunar = nextSolar.getLunar();
-								newDateStr = `🐉 ${nextLunar.getYear()}-${String(nextLunar.getMonth()).padStart(2, '0')}-${String(nextLunar.getDay()).padStart(2, '0')} ${timeStr}`;
+								const nextSolar = Solar.fromYmd(solarDate.getFullYear(), solarDate.getMonth() + 1, solarDate.getDate());
+								const nextLunar = nextSolar.getLunar();
+								return `🐉 ${nextLunar.getYear()}-${String(nextLunar.getMonth()).padStart(2, '0')}-${String(nextLunar.getDay()).padStart(2, '0')} ${timeStr}`;
 							}
-						} catch (e) { }
+						} catch (e) { return match; }
 					}
 				} else {
 					const oldMoment = window.moment(`${dateStr} ${timeStr}`, 'YYYY-MM-DD HH:mm');
-					let nextMoment = oldMoment.clone();
+					const nextMoment = oldMoment.clone();
 					if (interval === 'd') nextMoment.add(count, 'days');
 					else if (interval === 'w') nextMoment.add(count, 'weeks');
 					else if (interval === 'm') nextMoment.add(count, 'months');
-					else if (interval === 'y') nextMoment.add(count, 'years');
-					newDateStr = `📅 ${nextMoment.format('YYYY-MM-DD HH:mm')}`;
+					else if (interval === 'y' || interval === 'yearly-lunar') nextMoment.add(count, 'years');
+					return `📅 ${nextMoment.format('YYYY-MM-DD HH:mm')}`;
 				}
-				return newDateStr;
+				return match;
 			});
-
-			lines[lineIndex] = newLine;
-			new Notice(`✅ 已打卡！下一次提醒已更新`);
+			return newLine;
 		} else {
-			lines[lineIndex] = targetLine.replace(/- \[ \]/, '- [x]');
-			new Notice("已完成 ✅");
+			return targetLine.replace(/- \[ \]/, '- [x]');
 		}
+	}
+
+	async completeTask(path: string, lineIndex: number) {
+		const file = this.app.vault.getAbstractFileByPath(path);
+		if (!(file instanceof TFile)) return;
+		const content = await this.app.vault.read(file);
+		const lines = content.split('\n');
+		if (lineIndex >= lines.length) return;
+
+		const targetLine = lines[lineIndex];
+		if (!targetLine) return;
+
+		const newLine = this.getCompletedLine(targetLine);
+		lines[lineIndex] = newLine;
+
+		if (newLine.includes('- [x]')) {
+			new Notice("已完成 ✅");
+		} else if (newLine !== targetLine) {
+			new Notice(`✅ 已打卡！下一次提醒已更新`);
+		}
+
 		await this.app.vault.modify(file, lines.join('\n'));
 	}
 
@@ -1065,7 +1076,9 @@ export default class ReminderPlugin extends Plugin {
 				for (const task of fileTasks) {
 					if (task.lineIndex < lines.length) {
 						const line = lines[task.lineIndex];
-						if (line) lines[task.lineIndex] = line.replace(/- \[ \]/, '- [x]');
+						if (line) {
+							lines[task.lineIndex] = this.getCompletedLine(line);
+						}
 					}
 				}
 				await this.app.vault.modify(file, lines.join('\n'));
@@ -1495,23 +1508,23 @@ class CustomRelativeTimeModal extends Modal {
 
 // === 新增：生日设置弹窗 (已更新：移除双链、移除纪念日、默认农历、支持手动输入、占位符更新、默认当天) ===
 class BirthdaySettingModal extends Modal {
-    onSubmit: (data: { name: string, date: string, type: 'solar' | 'lunar', advance: boolean }) => void;
-    
-    constructor(app: App, onSubmit: (data: any) => void) {
-        super(app);
-        this.onSubmit = onSubmit;
-    }
+	onSubmit: (data: BirthdayData) => void;
 
-    onOpen() {
-        const { contentEl } = this;
-        contentEl.createEl("h3", { text: "🎂 新建生日" });
+	constructor(app: App, onSubmit: (data: BirthdayData) => void) {
+		super(app);
+		this.onSubmit = onSubmit;
+	}
 
-        let data = {
-            name: "",
-            date: window.moment().format('YYYY-MM-DD'), // [MODIFIED] 默认为今天
-            type: 'lunar' as 'solar' | 'lunar', // 默认农历
-            advance: true
-        };
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.createEl("h3", { text: "🎂 新建生日" });
+
+		const data: BirthdayData = {
+			name: "",
+			date: window.moment().format('YYYY-MM-DD'), // [MODIFIED] 默认为今天
+			type: 'lunar', // 默认农历
+			advance: true
+		};
 
         // 1. 名字输入
         new Setting(contentEl)
@@ -1558,7 +1571,7 @@ class BirthdaySettingModal extends Modal {
                 .addOption("lunar", "农历 (阴历)") 
                 .addOption("solar", "公历 (阳历)")
                 .setValue("lunar") 
-                .onChange(val => data.type = val as any)
+                .onChange(val => data.type = val as 'solar' | 'lunar')
             );
 
         // 4. 提前提醒开关
@@ -1612,7 +1625,7 @@ class TaskCreatorModal extends Modal {
 		}
 	}
 
-	generateId() { return Math.random().toString(36).substr(2, 9); }
+	generateId() { return Math.random().toString(36).substring(2, 11); }
 
 	addReminder(type: 'absolute' | 'relative' = 'absolute') {
 		if (type === 'absolute') {
@@ -1642,18 +1655,18 @@ class TaskCreatorModal extends Modal {
 	// [NEW] Helper to load headings into the dropdown
 	loadHeadings(filePath: string) {
 		if (!this.headingDropdown) return;
-		
+
 		const file = this.app.vault.getAbstractFileByPath(filePath);
 		if (file instanceof TFile) {
 			const cache = this.app.metadataCache.getFileCache(file);
 			const headings = cache?.headings;
-			
+
 			// Clear existing options (hacky but effective for DropdownComponent)
 			// @ts-ignore
 			this.headingDropdown.selectEl.innerHTML = "";
-			
+
 			if (headings && headings.length > 0) {
-				headings.forEach(h => {
+				headings.forEach((h: { level: number; heading: string }) => {
 					// Use "# Heading" format for better visibility
 					const label = `${'#'.repeat(h.level)} ${h.heading}`;
 					this.headingDropdown.addOption(h.heading, label);
@@ -1807,7 +1820,7 @@ class TaskCreatorModal extends Modal {
 			const o = selectEl.createEl("option", { text: opt.t, value: opt.v });
 			if (opt.v === this.recurrence) o.selected = true;
 		});
-		selectEl.onchange = (e: any) => this.recurrence = e.target.value;
+		selectEl.onchange = (e: Event) => this.recurrence = (e.target as HTMLSelectElement).value;
 		recurrenceDropdown = selectEl;
 
 
@@ -1962,14 +1975,15 @@ class TaskCreatorModal extends Modal {
 
 				sel.createEl("option", { text: "自定义...", value: "trigger_custom" });
 
-				sel.onchange = (e: any) => {
-					if (e.target.value === "trigger_custom") {
+		sel.onchange = (e: Event) => {
+			const target = e.target as HTMLSelectElement;
+			if (target.value === "trigger_custom") {
 						new CustomRelativeTimeModal(this.app, (val) => {
 							rem.offset = val;
 							this.refreshTimeList();
 						}).open();
 					} else {
-						rem.offset = e.target.value;
+				rem.offset = target.value;
 					}
 				};
 			}
